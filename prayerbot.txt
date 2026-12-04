@@ -149,6 +149,14 @@ def get_prayer_times(
 
     return None
 
+PERSIAN_MONTHS = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
+
+
+def persian_date_text(jd):
+    return f"{jd.day} {PERSIAN_MONTHS[jd.month - 1]} {jd.year}"
+
+
 # =========================
 # دریافت تاریخ قمری
 # =========================
@@ -197,7 +205,7 @@ async def build_daily_message():
         datetime=now
     )
 
-    persian_date = jalali_date.strftime("%d %B %Y")
+    persian_date = persian_date_text(jalali_date)
 
     hijri_date = await asyncio.to_thread(get_hijri_date, 3.5)
 
@@ -406,7 +414,7 @@ async def button_handler(
         datetime=datetime.now(tehran_tz)
     )
 
-    persian_date = jalali_date.strftime("%d %B %Y")
+    persian_date = persian_date_text(jalali_date)
 
     hijri_date = await asyncio.to_thread(get_hijri_date, timezone_value)
 

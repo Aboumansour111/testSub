@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 import requests
 from datetime import datetime, time
 import jdatetime
@@ -27,8 +29,8 @@ from telegram import error as telegram_error
 # تنظیمات
 # =========================
 
-BOT_TOKEN = "your_bot_token"
-CHANNEL_ID = "@your telegram channel"
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@azan10313")
 
 # شهرها (مختصات را بعداً خودت کامل کن)
 CITIES = {
@@ -43,6 +45,8 @@ CITIES = {
     "کرمان": (30.2839379, 57.0833628), "کرمانشاه": (34.3276924, 47.0777685), "گرگان": (36.8418265, 54.4333563),
     "مشهد": (36.2972006, 59.60669), "همدان": (34.7983275, 48.5148102), "یاسوج": (30.6637542, 51.594851),
     "یزد": (31.8974232, 54.3568562),
+    "شوشتر": (32.0465314, 48.8550226),
+    "گرمسار": (35.2207116, 52.3390856),
     "آزادشهر": (37.08719440000001, 55.1738513), "تربت حیدریه": (35.2874996, 59.22154759999999), "چناران": (36.6380511, 59.1183681),
     "دامغان": (36.1629254, 54.33398030000001), "دزفول": (32.3839747, 48.399618), "سبزوار": (36.2151823, 57.6678228),
     "شاهرود": (36.4182558, 54.9691735), "گلبهار": (36.5723656, 59.1928117), "ماهشهر": (30.5549969, 49.187884),
@@ -65,15 +69,15 @@ DAILY_CITIES = [
     "اصفهان",
     "اهواز",
     "قم",
-    "شوشتر",
-    "بیرجند"
-
+    "بیرجند",
 ]
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 PRAYER_NAMES = {
     "imsak": "امساک",
@@ -146,11 +150,45 @@ def get_prayer_times(
     return None
 
 # =========================
+# دریافت تاریخ قمری
+# =========================
+
+
+def get_hijri_date(timezone_value: float = 3.5):
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.praytime-almahdyoon.com/",
+    }
+    try:
+        r = requests.get(
+            "https://www.praytime-almahdyoon.com/api/public/hijri-date",
+            params={"timezone": timezone_value},
+            headers=headers,
+            timeout=15
+        )
+        if r.status_code == 200:
+            d = r.json()
+            if "day" in d and "month" in d and "year" in d:
+                return f"{d['day']} {d['month']} {d['year']}"
+    except Exception as e:
+        logging.error(f"Hijri API Error: {e}")
+    return None
+
+
+def date_header(title, persian_date, hijri_date):
+    text = f"{title}\n📅 {persian_date}\n"
+    if hijri_date:
+        text += f"🌙 {hijri_date}\n"
+    return text + "\n"
+
+
+# =========================
 # ارسال روزانه به کانال
 # =========================
 
 
-async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
+async def build_daily_message():
     tehran_tz = pytz.timezone("Asia/Tehran")
 
     now = datetime.now(tehran_tz)
@@ -161,7 +199,9 @@ async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
 
     persian_date = jalali_date.strftime("%d %B %Y")
 
-    message = f"🕌 اوقات شرعی امروز\n📅 {persian_date}\n\n"
+    hijri_date = await asyncio.to_thread(get_hijri_date, 3.5)
+
+    message = date_header("🕌 اوقات شرعی امروز", persian_date, hijri_date)
 
     city_count = 0
 
@@ -174,7 +214,8 @@ async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
 
         timezone_value = 4.5 if city in AFGHAN_CITIES else 3.5
 
-        data = get_prayer_times(
+        data = await asyncio.to_thread(
+            get_prayer_times,
             lat,
             lon,
             timezone_value
@@ -208,6 +249,14 @@ async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
 
     if city_count == 0:
         logging.warning("No prayer data found.")
+        return None
+
+    return message.strip() + "\n\n🆔 @praytime_mahdyoon_bot\n☀️ @AZAN10313"
+
+
+async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
+    message = await build_daily_message()
+    if not message:
         return
 
     try:
@@ -227,8 +276,27 @@ async def daily_prayer_job(context: ContextTypes.DEFAULT_TYPE):
 
 main_keyboard = ReplyKeyboardMarkup(
     [[KeyboardButton("انتخاب شهر")]],
-    resize_keyboard=True
+    resize_keyboard=True,
+    is_persistent=True
 )
+
+CHOOSE_CITY = "choose_city"
+
+choose_city_markup = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("🏙 انتخاب شهر", callback_data=CHOOSE_CITY)]]
+)
+
+
+def cities_markup():
+    cities = sorted(CITIES.keys())
+    keyboard = []
+    row = []
+    for i, city in enumerate(cities, start=1):
+        row.append(InlineKeyboardButton(city, callback_data=city))
+        if i % 3 == 0 or i == len(cities):
+            keyboard.append(row)
+            row = []
+    return InlineKeyboardMarkup(keyboard)
 
 # =========================
 # استارت
@@ -242,6 +310,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_keyboard
     )
 
+    await update.message.reply_text(
+        "👇",
+        reply_markup=choose_city_markup
+    )
+
 # =========================
 # نمایش شهرها
 # =========================
@@ -249,8 +322,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_cities(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    if update.message.text != "انتخاب شهر":
-        return
 
     cities = sorted(CITIES.keys())
 
@@ -272,7 +343,7 @@ async def show_cities(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "شهر مورد نظر را انتخاب کنید:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        reply_markup=cities_markup()
     )
 
 # =========================
@@ -289,6 +360,13 @@ async def button_handler(
     await query.answer()
 
     city = query.data
+
+    if city == CHOOSE_CITY:
+        await query.message.reply_text(
+            "شهر مورد نظر را انتخاب کنید:",
+            reply_markup=cities_markup()
+        )
+        return
 
     if city not in CITIES:
         await query.edit_message_text(
@@ -308,7 +386,8 @@ async def button_handler(
 
     timezone_value = 4.5 if city in AFGHAN_CITIES else 3.5
 
-    data = get_prayer_times(
+    data = await asyncio.to_thread(
+        get_prayer_times,
         lat,
         lon,
         timezone_value
@@ -316,7 +395,8 @@ async def button_handler(
 
     if not data:
         await query.edit_message_text(
-            "خطا در دریافت اطلاعات."
+            "خطا در دریافت اطلاعات.",
+            reply_markup=choose_city_markup
         )
         return
 
@@ -328,10 +408,9 @@ async def button_handler(
 
     persian_date = jalali_date.strftime("%d %B %Y")
 
-    message = (
-        f"🕌 اوقات شرعی {city}\n"
-        f"📅 {persian_date}\n\n"
-    )
+    hijri_date = await asyncio.to_thread(get_hijri_date, timezone_value)
+
+    message = date_header(f"🕌 اوقات شرعی {city}", persian_date, hijri_date)
 
     order = [
         "imsak",
@@ -355,7 +434,8 @@ async def button_handler(
             )
 
     await query.edit_message_text(
-        message.strip()
+        message.strip(),
+        reply_markup=choose_city_markup
     )
 
 # =========================
@@ -367,10 +447,25 @@ async def send_today(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    await daily_prayer_job(context)
+    is_admin = False
+    try:
+        member = await context.bot.get_chat_member(
+            CHANNEL_ID, update.effective_user.id
+        )
+        is_admin = member.status in ("administrator", "creator")
+    except Exception:
+        pass
 
+    if is_admin:
+        await daily_prayer_job(context)
+        await update.message.reply_text(
+            "پیام امروز به کانال ارسال شد."
+        )
+        return
+
+    message = await build_daily_message()
     await update.message.reply_text(
-        "پیام امروز به کانال ارسال شد."
+        message or "خطا در دریافت اطلاعات."
     )
 
 # =========================
@@ -383,6 +478,9 @@ def main():
     app = Application.builder() \
         .token(BOT_TOKEN) \
         .build()
+
+    if app.job_queue is None:
+        raise RuntimeError("Install python-telegram-bot[job-queue]")
 
     if app.job_queue:
 
@@ -401,13 +499,6 @@ def main():
         CommandHandler(
             "start",
             start
-        )
-    )
-
-    app.add_handler(
-        CommandHandler(
-            "sendtoday",
-            send_today
         )
     )
 
